@@ -1,0 +1,20 @@
+# 编译产物
+*.o
+*.elf
+*.hex
+*.bin
+*.axf
+*.map
+build/
+obj/
+output/
+
+# keil工程临时文件
+*.uvopt
+*.uvgui*
+*.bak
+
+# vscode缓存
+.vscode/
+.DS_Store
+__pycache__/
