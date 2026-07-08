@@ -1,20 +1,31 @@
-# 编译产物
-*.o
-*.elf
-*.hex
-*.bin
-*.axf
-*.map
-build/
-obj/
-output/
-
-# keil工程临时文件
+# Keil MDK 编译产物
 *.uvopt
-*.uvgui*
-*.bak
+*.uvoptx
+*.hex
+*.axf
+*.elf
+*.map
+*.lst
+*.o
+*.d
+*.crf
+*.dep
+*.sct
+Objects/
+Listings/
 
-# vscode缓存
-.vscode/
+# 系统临时文件
 .DS_Store
-__pycache__/
+Thumbs.db
+*.log
+*.tmp
+
+# OneDrive/缓存
+.vs/
+.vscode/.cache
+*.suo
+*.user
+
+# Git自身无关
+*.zip
+*.rar
