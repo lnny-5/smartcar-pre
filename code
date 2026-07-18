@@ -2,7 +2,6 @@
 * 总钻风摄像头 + 菜单 + DRV8701E双电机 + IMU963RA陀螺仪
 * 八邻域视觉方案 + 转向方向修正 + 线条稳定显示
 * 红边线 + 绿中线
-* 修复：按键使用GPIO直接读取（不依赖key库）
 *********************************************************************************************************************/
 
 #include "zf_common_headfile.h"
@@ -23,12 +22,6 @@
 #define PWM_R               (TIM5_PWM_CH4_A3)
 
 #define PIT_TIMER           (TIM6_PIT)
-
-// =====================按键引脚定义（根据实际硬件修改）=====================
-#define KEY_1_PIN           (C1)    // 上/增加
-#define KEY_2_PIN           (C2)    // 下/减少
-#define KEY_3_PIN           (C3)    // 确认/进入
-#define KEY_4_PIN           (C4)    // 返回/退出
 
 // =====================图像参数=====================
 #define IMG_H               120
@@ -142,33 +135,6 @@ ViewCache_t view_cache = {0};
 uint8_t view_first_draw = 1;
 
 // ============================================================
-// 【新增】按键扫描（GPIO直接读取，带消抖）
-// ============================================================
-uint8_t key_scan(void)
-{
-    static uint8_t key_state[4] = {0, 0, 0, 0};
-    static uint16_t key_cnt[4] = {0, 0, 0, 0};
-    uint8_t key_pins[4] = {KEY_1_PIN, KEY_2_PIN, KEY_3_PIN, KEY_4_PIN};
-    uint8_t key_return = 0;
-    
-    for(int i = 0; i < 4; i++) {
-        // 检测按键是否按下（低电平有效）
-        if(gpio_get_level(key_pins[i]) == GPIO_LOW) {
-            key_cnt[i]++;
-            // 连续检测到20次低电平（约600ms）认为按键有效
-            if(key_cnt[i] == 20 && key_state[i] == 0) {
-                key_state[i] = 1;  // 按下
-                key_return = i + 1;
-            }
-        } else {
-            key_cnt[i] = 0;
-            key_state[i] = 0;  // 释放
-        }
-    }
-    return key_return;
-}
-
-// ============================================================
 // 转向PID
 // ============================================================
 void steer_pid_calc(void)
@@ -188,44 +154,26 @@ void steer_pid_calc(void)
 }
 
 // ============================================================
-// 大津法阈值（带平滑优化）
+// 大津法阈值
 // ============================================================
-static uint8_t smooth_thr = 100;
-
 uint8_t otsu_threshold(void)
 {
     int histogram[256] = {0};
     int total = IMG_H * IMG_W;
-    for(int i = 0; i < total; i++) {
-        histogram[mt9v03x_image[0][i]]++;
-    }
-    float sum = 0; 
-    for(int i = 0; i < 256; i++) sum += i * histogram[i];
-    float sumB = 0; 
-    int wB = 0, wF = 0; 
-    float varMax = 0; 
-    uint8_t thr = 100;
-    
+    for(int i = 0; i < total; i++) histogram[mt9v03x_image[0][i]]++;
+    float sum = 0; for(int i = 0; i < 256; i++) sum += i * histogram[i];
+    float sumB = 0; int wB = 0, wF = 0; float varMax = 0; uint8_t thr = 100;
     for(int t = 0; t < 256; t++) {
-        wB += histogram[t]; 
-        if(wB == 0) continue;
-        wF = total - wB; 
-        if(wF == 0) break;
+        wB += histogram[t]; if(wB == 0) continue;
+        wF = total - wB; if(wF == 0) break;
         sumB += t * histogram[t];
-        float mB = sumB / wB;
-        float mF = (sum - sumB) / wF;
+        float mB = sumB / wB, mF = (sum - sumB) / wF;
         float var = (float)wB * wF * (mB - mF) * (mB - mF);
-        if(var > varMax) { 
-            varMax = var; 
-            thr = t; 
-        }
+        if(var > varMax) { varMax = var; thr = t; }
     }
     if(thr < 30) thr = 30;
     if(thr > 180) thr = 180;
-    
-    // 【优化】阈值平滑，避免跳变
-    smooth_thr = (smooth_thr * 3 + thr) / 4;
-    return smooth_thr;
+    return thr;
 }
 
 // ============================================================
@@ -635,7 +583,7 @@ void draw_view_menu(void)
 }
 
 // ============================================================
-// Camera 菜单 - 稳定显示三条线
+// 【修复】Camera 菜单 - 稳定显示三条线
 // ============================================================
 void draw_camera_menu(void)
 {
@@ -700,12 +648,14 @@ void draw_camera_menu(void)
     }
 }
 
-// ============================================================
-// 【修改】菜单按键处理 - 使用key_scan()替代key_get_state()
-// ============================================================
+// =====================菜单按键处理=====================
 void menu_process(void)
 {
-    uint8_t key = key_scan();
+    uint8_t key = 0;
+    if(KEY_SHORT_PRESS == key_get_state(KEY_1)) { key = 1; key_clear_state(KEY_1); }
+    else if(KEY_SHORT_PRESS == key_get_state(KEY_2)) { key = 2; key_clear_state(KEY_2); }
+    else if(KEY_SHORT_PRESS == key_get_state(KEY_3)) { key = 3; key_clear_state(KEY_3); }
+    else if(KEY_SHORT_PRESS == key_get_state(KEY_4)) { key = 4; key_clear_state(KEY_4); }
     if(key == 0) return;
     
     if(menu_state == MENU_EDIT) {
@@ -825,15 +775,7 @@ int main(void)
     ips200_set_color(RGB565_RED, RGB565_BLACK);
     system_delay_ms(500);
     
-    // ============================================================
-    // 【修改】按键初始化 - 使用GPIO直接读取，替代key_init()
-    // ============================================================
-    // 初始化按键GPIO
-    gpio_init(KEY_1_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
-    gpio_init(KEY_2_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
-    gpio_init(KEY_3_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
-    gpio_init(KEY_4_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
-    
+    key_init(5);
     gpio_init(SWITCH1, GPI, GPIO_HIGH, GPI_FLOATING_IN);
     gpio_init(SWITCH2, GPI, GPIO_HIGH, GPI_FLOATING_IN);
     gpio_init(LED2, GPO, GPIO_HIGH, GPO_PUSH_PULL);
@@ -868,13 +810,17 @@ int main(void)
         steer_pid_calc();
         
         // ============================================================
-        // 电机输出 - 转向方向修正
+        // 【核心】电机输出 - 转向方向修正 + 速度10
+        // Center偏右(>94) → 右转 → right_speed减小 → 车右转
+        // Center偏左(<94) → 左转 → left_speed减小 → 车左转
         // ============================================================
         int16_t speed = params.base_speed;
         int16_t diff = (int16_t)(steer_out * 15 / 600);
         
-        int16_t left_speed = speed - diff;
-        int16_t right_speed = speed + diff;
+        // 修正：正数steer_out → 右转
+        // Center=112, steer_out=+15 → 右转
+        int16_t left_speed = speed - diff;   // 10 - 15 = -5
+        int16_t right_speed = speed + diff;  // 10 + 15 = 25
         
         if(left_speed > 50) left_speed = 50;
         if(left_speed < -50) left_speed = -50;
@@ -905,9 +851,7 @@ int main(void)
         else { gpio_set_level(LED2, GPIO_HIGH); }
         count_led = ((100 != count_led) ? (count_led + 1) : (1));
         
-        // ============================================================
-        // 【修改】按键处理 - 直接调用menu_process()，不再调用key_scanner()
-        // ============================================================
+        key_scanner();
         menu_process();
         if(menu_state == MENU_CAMERA) draw_camera_menu();
         if(menu_state == MENU_VIEW) draw_view_menu();
