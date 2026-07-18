@@ -1,0 +1,916 @@
+/*********************************************************************************************************************
+* 总钻风摄像头 + 菜单 + DRV8701E双电机 + IMU963RA陀螺仪
+* 八邻域视觉方案 + 转向方向修正 + 线条稳定显示
+* 红边线 + 绿中线
+* 修复：按键使用GPIO直接读取（不依赖key库）
+*********************************************************************************************************************/
+
+#include "zf_common_headfile.h"
+#include "zf_device_ips200.h"
+#include "zf_device_mt9v03x.h"
+#include "zf_device_key.h"
+#include "zf_device_imu963ra.h"
+
+// =====================硬件定义=====================
+#define SWITCH1             (D3 )
+#define SWITCH2             (D4 )
+#define LED1                (H2 )
+#define LED2                (B13)
+
+#define DIR_L               (A0)
+#define PWM_L               (TIM5_PWM_CH2_A1)
+#define DIR_R               (A2)
+#define PWM_R               (TIM5_PWM_CH4_A3)
+
+#define PIT_TIMER           (TIM6_PIT)
+
+// =====================按键引脚定义（根据实际硬件修改）=====================
+#define KEY_1_PIN           (C1)    // 上/增加
+#define KEY_2_PIN           (C2)    // 下/减少
+#define KEY_3_PIN           (C3)    // 确认/进入
+#define KEY_4_PIN           (C4)    // 返回/退出
+
+// =====================图像参数=====================
+#define IMG_H               120
+#define IMG_W               188
+#define IMG_CENTER          (IMG_W/2)
+
+#define white_pixel         255
+#define black_pixel         0
+#define border_max          IMG_W - 2
+#define border_min          1
+
+// =====================八邻域参数=====================
+#define USE_NUM             IMG_H * 3
+#define THRESHOLD_MAX       255 * 5
+#define THRESHOLD_MIN       255 * 2
+
+// =====================全局变量=====================
+uint8_t original_image[IMG_H][IMG_W];
+uint8_t bin_image[IMG_H][IMG_W];
+uint8_t display_image[IMG_H][IMG_W];
+
+uint8_t l_border[IMG_H];
+uint8_t r_border[IMG_H];
+uint8_t center_line[IMG_H];
+int16_t track_center = IMG_CENTER;
+uint8_t lost_count = 0;
+uint8_t hightest = 0;
+
+uint16_t points_l[USE_NUM][2];
+uint16_t points_r[USE_NUM][2];
+uint16_t dir_l[USE_NUM];
+uint16_t dir_r[USE_NUM];
+uint16_t data_stastics_l = 0;
+uint16_t data_stastics_r = 0;
+uint8_t start_point_l[2] = {0};
+uint8_t start_point_r[2] = {0};
+
+// =====================转向PID参数=====================
+float steer_kp = 0.80f;
+float steer_kp2 = 0.0020f;
+float steer_kd = 0.20f;
+float gyro_gkd = 0.04f;
+int16_t steer_out = 0;
+int16_t last_err = 0;
+int16_t gyro_yaw = 0;
+
+// =====================路障状态机=====================
+typedef enum {
+    OBST_NORMAL = 0,
+    OBST_FRONT
+} ObstacleState;
+ObstacleState g_obstacle_state = OBST_NORMAL;
+uint8_t obstacle_counter = 0;
+uint8_t recover_counter = 0;
+
+// =====================菜单参数=====================
+typedef struct {
+    float steer_kp;
+    float steer_kp2;
+    float steer_kd;
+    float gyro_gkd;
+    int16_t base_speed;
+    int16_t white_threshold;
+    int16_t min_line_width;
+    int16_t max_line_width;
+    uint8_t obstacle_enable;
+    float obstacle_shrink_rate;
+    uint8_t obstacle_continuous;
+} menu_params_t;
+
+menu_params_t params = {
+    .steer_kp = 0.80f,
+    .steer_kp2 = 0.0020f,
+    .steer_kd = 0.20f,
+    .gyro_gkd = 0.04f,
+    .base_speed = 10,
+    .white_threshold = 100,
+    .min_line_width = 6,
+    .max_line_width = 160,
+    .obstacle_enable = 1,
+    .obstacle_shrink_rate = 0.35f,
+    .obstacle_continuous = 4,
+};
+
+// =====================菜单状态=====================
+#define MENU_NORMAL         0
+#define MENU_MAIN           1
+#define MENU_PID            2
+#define MENU_SPEED          3
+#define MENU_IMAGE          4
+#define MENU_VIEW           5
+#define MENU_EDIT           6
+#define MENU_CAMERA         7
+#define MENU_OBSTACLE       8
+
+uint8_t menu_state = MENU_NORMAL;
+uint8_t menu_index = 0;
+uint8_t edit_mode = 0;
+uint8_t camera_new_frame = 0;
+uint8_t gyro_ready = 0;
+
+// =====================View缓存=====================
+typedef struct {
+    int16_t center;
+    int16_t steer;
+    int16_t speed;
+    int16_t gyro;
+    uint8_t gyro_ready;
+} ViewCache_t;
+ViewCache_t view_cache = {0};
+uint8_t view_first_draw = 1;
+
+// ============================================================
+// 【新增】按键扫描（GPIO直接读取，带消抖）
+// ============================================================
+uint8_t key_scan(void)
+{
+    static uint8_t key_state[4] = {0, 0, 0, 0};
+    static uint16_t key_cnt[4] = {0, 0, 0, 0};
+    uint8_t key_pins[4] = {KEY_1_PIN, KEY_2_PIN, KEY_3_PIN, KEY_4_PIN};
+    uint8_t key_return = 0;
+    
+    for(int i = 0; i < 4; i++) {
+        // 检测按键是否按下（低电平有效）
+        if(gpio_get_level(key_pins[i]) == GPIO_LOW) {
+            key_cnt[i]++;
+            // 连续检测到20次低电平（约600ms）认为按键有效
+            if(key_cnt[i] == 20 && key_state[i] == 0) {
+                key_state[i] = 1;  // 按下
+                key_return = i + 1;
+            }
+        } else {
+            key_cnt[i] = 0;
+            key_state[i] = 0;  // 释放
+        }
+    }
+    return key_return;
+}
+
+// ============================================================
+// 转向PID
+// ============================================================
+void steer_pid_calc(void)
+{
+    int16_t err = track_center - IMG_CENTER;
+    int16_t err_diff = err - last_err;
+    
+    steer_out = (int16_t)(params.steer_kp * err 
+                       + params.steer_kp2 * err * abs(err)
+                       + params.steer_kd * err_diff
+                       + params.gyro_gkd * gyro_yaw);
+    
+    if(steer_out > 600) steer_out = 600;
+    if(steer_out < -600) steer_out = -600;
+    if(abs(steer_out) < 5) steer_out = 0;
+    last_err = err;
+}
+
+// ============================================================
+// 大津法阈值（带平滑优化）
+// ============================================================
+static uint8_t smooth_thr = 100;
+
+uint8_t otsu_threshold(void)
+{
+    int histogram[256] = {0};
+    int total = IMG_H * IMG_W;
+    for(int i = 0; i < total; i++) {
+        histogram[mt9v03x_image[0][i]]++;
+    }
+    float sum = 0; 
+    for(int i = 0; i < 256; i++) sum += i * histogram[i];
+    float sumB = 0; 
+    int wB = 0, wF = 0; 
+    float varMax = 0; 
+    uint8_t thr = 100;
+    
+    for(int t = 0; t < 256; t++) {
+        wB += histogram[t]; 
+        if(wB == 0) continue;
+        wF = total - wB; 
+        if(wF == 0) break;
+        sumB += t * histogram[t];
+        float mB = sumB / wB;
+        float mF = (sum - sumB) / wF;
+        float var = (float)wB * wF * (mB - mF) * (mB - mF);
+        if(var > varMax) { 
+            varMax = var; 
+            thr = t; 
+        }
+    }
+    if(thr < 30) thr = 30;
+    if(thr > 180) thr = 180;
+    
+    // 【优化】阈值平滑，避免跳变
+    smooth_thr = (smooth_thr * 3 + thr) / 4;
+    return smooth_thr;
+}
+
+// ============================================================
+// 二值化
+// ============================================================
+void image_binary(void)
+{
+    if(mt9v03x_finish_flag == 0) return;
+    uint8_t thr = otsu_threshold();
+    for(int i = 0; i < IMG_H; i++) {
+        for(int j = 0; j < IMG_W; j++) {
+            bin_image[i][j] = (mt9v03x_image[i][j] > thr) ? white_pixel : black_pixel;
+        }
+    }
+    mt9v03x_finish_flag = 0;
+}
+
+// ============================================================
+// 形态学滤波
+// ============================================================
+void image_filter(void)
+{
+    uint16 i, j;
+    uint32 num = 0;
+    for(i = 1; i < IMG_H - 1; i++) {
+        for(j = 1; j < IMG_W - 1; j++) {
+            num = bin_image[i-1][j-1] + bin_image[i-1][j] + bin_image[i-1][j+1]
+                + bin_image[i][j-1] + bin_image[i][j+1]
+                + bin_image[i+1][j-1] + bin_image[i+1][j] + bin_image[i+1][j+1];
+            if(num >= THRESHOLD_MAX && bin_image[i][j] == 0) {
+                bin_image[i][j] = white_pixel;
+            }
+            if(num <= THRESHOLD_MIN && bin_image[i][j] == white_pixel) {
+                bin_image[i][j] = black_pixel;
+            }
+        }
+    }
+}
+
+// ============================================================
+// 画黑框
+// ============================================================
+void image_draw_rectan(void)
+{
+    for(int i = 0; i < IMG_H; i++) {
+        bin_image[i][0] = 0;
+        bin_image[i][1] = 0;
+        bin_image[i][IMG_W-1] = 0;
+        bin_image[i][IMG_W-2] = 0;
+    }
+    for(int i = 0; i < IMG_W; i++) {
+        bin_image[0][i] = 0;
+        bin_image[1][i] = 0;
+    }
+}
+
+// ============================================================
+// 找起点
+// ============================================================
+uint8_t get_start_point(uint8_t start_row)
+{
+    uint8_t i = 0;
+    uint8_t l_found = 0, r_found = 0;
+    
+    start_point_l[0] = 0;
+    start_point_l[1] = 0;
+    start_point_r[0] = 0;
+    start_point_r[1] = 0;
+    
+    for(i = IMG_CENTER; i > border_min; i--) {
+        if(bin_image[start_row][i] == white_pixel && bin_image[start_row][i-1] == 0) {
+            start_point_l[0] = i;
+            start_point_l[1] = start_row;
+            l_found = 1;
+            break;
+        }
+    }
+    for(i = IMG_CENTER; i < border_max; i++) {
+        if(bin_image[start_row][i] == white_pixel && bin_image[start_row][i+1] == 0) {
+            start_point_r[0] = i;
+            start_point_r[1] = start_row;
+            r_found = 1;
+            break;
+        }
+    }
+    return (l_found && r_found);
+}
+
+// ============================================================
+// 八邻域方向数组
+// ============================================================
+const int8_t seeds_l[8][2] = {{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1},{1,0},{1,1}};
+const int8_t seeds_r[8][2] = {{0,1},{1,1},{1,0},{1,-1},{0,-1},{-1,-1},{-1,0},{-1,1}};
+
+// ============================================================
+// 八邻域搜索
+// ============================================================
+void search_l_r(uint16 break_flag, uint16 *l_stastic, uint16 *r_stastic,
+                uint8 l_start_x, uint8 l_start_y, uint8 r_start_x, uint8 r_start_y, uint8 *hightest)
+{
+    uint8 i, j;
+    uint8 center_point_l[2] = {l_start_x, l_start_y};
+    uint8 center_point_r[2] = {r_start_x, r_start_y};
+    uint8 search_filds_l[8][2], search_filds_r[8][2];
+    uint8 temp_l[8][2], temp_r[8][2];
+    uint8 index_l, index_r;
+    uint16 l_data = *l_stastic, r_data = *r_stastic;
+    
+    while(break_flag--) {
+        for(i = 0; i < 8; i++) {
+            search_filds_l[i][0] = center_point_l[0] + seeds_l[i][0];
+            search_filds_l[i][1] = center_point_l[1] + seeds_l[i][1];
+        }
+        points_l[l_data][0] = center_point_l[0];
+        points_l[l_data][1] = center_point_l[1];
+        l_data++;
+        
+        for(i = 0; i < 8; i++) {
+            search_filds_r[i][0] = center_point_r[0] + seeds_r[i][0];
+            search_filds_r[i][1] = center_point_r[1] + seeds_r[i][1];
+        }
+        points_r[r_data][0] = center_point_r[0];
+        points_r[r_data][1] = center_point_r[1];
+        r_data++;
+        
+        index_l = 0;
+        for(i = 0; i < 8; i++) temp_l[i][0] = temp_l[i][1] = 0;
+        for(i = 0; i < 8; i++) {
+            int nr = search_filds_l[(i+1)&7][1], nc = search_filds_l[(i+1)&7][0];
+            if(search_filds_l[i][0] >= 0 && search_filds_l[i][0] < IMG_W &&
+               search_filds_l[i][1] >= 0 && search_filds_l[i][1] < IMG_H) {
+                if(bin_image[search_filds_l[i][1]][search_filds_l[i][0]] == 0 &&
+                   nr >= 0 && nr < IMG_H && nc >= 0 && nc < IMG_W &&
+                   bin_image[nr][nc] == white_pixel) {
+                    temp_l[index_l][0] = search_filds_l[i][0];
+                    temp_l[index_l][1] = search_filds_l[i][1];
+                    index_l++;
+                    dir_l[l_data - 1] = i;
+                }
+            }
+        }
+        if(index_l) {
+            center_point_l[0] = temp_l[0][0];
+            center_point_l[1] = temp_l[0][1];
+            for(j = 0; j < index_l; j++) {
+                if(center_point_l[1] > temp_l[j][1]) {
+                    center_point_l[0] = temp_l[j][0];
+                    center_point_l[1] = temp_l[j][1];
+                }
+            }
+        }
+        
+        index_r = 0;
+        for(i = 0; i < 8; i++) temp_r[i][0] = temp_r[i][1] = 0;
+        for(i = 0; i < 8; i++) {
+            int nr = search_filds_r[(i+1)&7][1], nc = search_filds_r[(i+1)&7][0];
+            if(search_filds_r[i][0] >= 0 && search_filds_r[i][0] < IMG_W &&
+               search_filds_r[i][1] >= 0 && search_filds_r[i][1] < IMG_H) {
+                if(bin_image[search_filds_r[i][1]][search_filds_r[i][0]] == 0 &&
+                   nr >= 0 && nr < IMG_H && nc >= 0 && nc < IMG_W &&
+                   bin_image[nr][nc] == white_pixel) {
+                    temp_r[index_r][0] = search_filds_r[i][0];
+                    temp_r[index_r][1] = search_filds_r[i][1];
+                    index_r++;
+                    dir_r[r_data - 1] = i;
+                }
+            }
+        }
+        if(index_r) {
+            center_point_r[0] = temp_r[0][0];
+            center_point_r[1] = temp_r[0][1];
+            for(j = 0; j < index_r; j++) {
+                if(center_point_r[1] > temp_r[j][1]) {
+                    center_point_r[0] = temp_r[j][0];
+                    center_point_r[1] = temp_r[j][1];
+                }
+            }
+        }
+        
+        if(r_data > 3 && l_data > 3) {
+            if(points_r[r_data-1][0] == points_r[r_data-2][0] && 
+               points_r[r_data-1][1] == points_r[r_data-2][1]) break;
+        }
+        if(r_data > 2 && l_data > 2) {
+            if(abs(points_r[r_data-1][0] - points_l[l_data-2][0]) < 3 &&
+               abs(points_r[r_data-1][1] - points_l[l_data-2][1]) < 3) {
+                *hightest = (points_r[r_data-1][1] + points_l[l_data-2][1]) >> 1;
+                break;
+            }
+        }
+    }
+    *l_stastic = l_data;
+    *r_stastic = r_data;
+}
+
+// ============================================================
+// 提取边线
+// ============================================================
+void get_left(uint16 total_L)
+{
+    for(int i = 0; i < IMG_H; i++) l_border[i] = border_min;
+    uint8_t h = IMG_H - 2;
+    for(uint16 j = 0; j < total_L && h > 0; j++) {
+        if(points_l[j][1] == h) {
+            l_border[h] = points_l[j][0] + 1;
+            h--;
+        }
+    }
+}
+
+void get_right(uint16 total_R)
+{
+    for(int i = 0; i < IMG_H; i++) r_border[i] = border_max;
+    uint8_t h = IMG_H - 2;
+    for(uint16 j = 0; j < total_R && h > 0; j++) {
+        if(points_r[j][1] == h) {
+            r_border[h] = points_r[j][0] - 1;
+            h--;
+        }
+    }
+}
+
+// ============================================================
+// 计算中线
+// ============================================================
+void calculate_center_line(void)
+{
+    uint32_t center_sum = 0;
+    uint32_t weight_sum = 0;
+    int valid_rows = 0;
+    
+    for(int row = IMG_H - 2; row >= 0 && row < IMG_H; row--) {
+        int l = l_border[row];
+        int r = r_border[row];
+        if(l > border_min && r < border_max && (r - l) > params.min_line_width) {
+            int center = (l + r) / 2;
+            center_line[row] = center;
+            int weight = IMG_H - row;
+            center_sum += center * weight;
+            weight_sum += weight;
+            valid_rows++;
+        }
+    }
+    
+    static int16_t last_center = IMG_CENTER;
+    if(weight_sum > 0 && valid_rows >= 2) {
+        track_center = (int16_t)(center_sum / weight_sum);
+        if(track_center < 15) track_center = 15;
+        if(track_center > IMG_W - 15) track_center = IMG_W - 15;
+        last_center = track_center;
+        lost_count = 0;
+    } else {
+        lost_count++;
+        track_center = last_center;
+    }
+}
+
+// ============================================================
+// 生成显示图像
+// ============================================================
+void generate_display_image(void)
+{
+    for(int i = 0; i < IMG_H; i++) {
+        for(int j = 0; j < IMG_W; j++) {
+            display_image[i][j] = bin_image[i][j];
+        }
+    }
+}
+
+// ============================================================
+// 视觉主流程
+// ============================================================
+void vision_process(void)
+{
+    if(mt9v03x_finish_flag == 0) return;
+    
+    image_binary();
+    image_filter();
+    image_draw_rectan();
+    
+    data_stastics_l = 0;
+    data_stastics_r = 0;
+    hightest = 0;
+    
+    if(get_start_point(IMG_H - 2)) {
+        search_l_r((uint16)USE_NUM, &data_stastics_l, &data_stastics_r,
+                   start_point_l[0], start_point_l[1],
+                   start_point_r[0], start_point_r[1],
+                   &hightest);
+        get_left(data_stastics_l);
+        get_right(data_stastics_r);
+    }
+    
+    calculate_center_line();
+    generate_display_image();
+    
+    mt9v03x_finish_flag = 0;
+}
+
+// =====================路障检测=====================
+void obstacle_detection(void)
+{
+    if(!params.obstacle_enable) { g_obstacle_state = OBST_NORMAL; return; }
+    g_obstacle_state = OBST_NORMAL;
+}
+
+// =====================绘制菜单=====================
+void draw_menu_background(void) { ips200_full(RGB565_GRAY); }
+
+void draw_main_menu(void)
+{
+    const char *items[] = {"PID Params", "Speed Params", "Image Params", "Obstacle Params", "View Status", "Camera"};
+    uint8_t count = 6;
+    draw_menu_background();
+    ips200_show_string(80, 0, "MAIN MENU");
+    for(uint8_t i = 0; i < count; i++) {
+        if(i == menu_index) { ips200_show_string(20, 30 + i * 26, ">"); ips200_set_color(RGB565_RED, RGB565_GRAY); }
+        else { ips200_set_color(RGB565_BLACK, RGB565_GRAY); }
+        ips200_show_string(40, 30 + i * 26, items[i]);
+    }
+    ips200_set_color(RGB565_BLACK, RGB565_GRAY);
+    ips200_show_string(20, 200, "UP/DN:Select  ENT:Enter");
+    ips200_show_string(20, 220, "BACK:Exit");
+}
+
+void draw_pid_menu(void)
+{
+    const char *items[] = {"KP", "KP2", "KD", "GKD"};
+    float *values[] = {&params.steer_kp, &params.steer_kp2, &params.steer_kd, &params.gyro_gkd};
+    draw_menu_background();
+    ips200_show_string(80, 0, "PID PARAMS");
+    for(uint8_t i = 0; i < 4; i++) {
+        if(i == menu_index) { ips200_show_string(10, 30 + i * 30, ">"); ips200_set_color(RGB565_RED, RGB565_GRAY); }
+        else { ips200_set_color(RGB565_BLACK, RGB565_GRAY); }
+        ips200_show_string(30, 30 + i * 30, items[i]);
+        ips200_show_float(100, 30 + i * 30, *values[i], 5, 3);
+    }
+    ips200_set_color(RGB565_BLACK, RGB565_GRAY);
+    ips200_show_string(20, 200, "ENT:Edit  BACK:Exit");
+}
+
+void draw_speed_menu(void)
+{
+    draw_menu_background();
+    ips200_show_string(80, 0, "SPEED PARAMS");
+    ips200_show_string(30, 30, "Base Speed:");
+    ips200_show_int(150, 30, params.base_speed, 5);
+    ips200_show_string(20, 200, "ENT:Edit  BACK:Exit");
+}
+
+void draw_image_menu(void)
+{
+    draw_menu_background();
+    ips200_show_string(80, 0, "IMAGE PARAMS");
+    ips200_show_string(30, 30, "White Thr:");
+    ips200_show_int(150, 30, params.white_threshold, 5);
+    ips200_show_string(30, 60, "Min Width:");
+    ips200_show_int(150, 60, params.min_line_width, 5);
+    ips200_show_string(30, 90, "Max Width:");
+    ips200_show_int(150, 90, params.max_line_width, 5);
+    ips200_show_string(20, 200, "ENT:Edit  BACK:Exit");
+}
+
+void draw_obstacle_menu(void)
+{
+    draw_menu_background();
+    ips200_show_string(70, 0, "OBSTACLE PARAMS");
+    ips200_show_string(30, 30, "Enable:");
+    ips200_show_string(120, 30, params.obstacle_enable ? "ON" : "OFF");
+    ips200_show_string(30, 60, "Shrink Rate:");
+    ips200_show_float(150, 60, params.obstacle_shrink_rate, 5, 3);
+    ips200_show_string(30, 90, "Continuous:");
+    ips200_show_int(150, 90, params.obstacle_continuous, 3);
+    ips200_show_string(30, 130, "Status:");
+    ips200_show_string(120, 130, (g_obstacle_state == OBST_FRONT) ? "FRONT" : "NORMAL");
+    ips200_show_string(20, 200, "ENT:Edit  BACK:Exit");
+}
+
+void draw_view_menu(void)
+{
+    if(view_first_draw) {
+        view_first_draw = 0;
+        draw_menu_background();
+        ips200_show_string(80, 0, "STATUS VIEW");
+        ips200_set_color(RGB565_WHITE, RGB565_GRAY);
+        ips200_show_string(5, 24, "Center:");
+        ips200_show_string(5, 48, "Steer:");
+        ips200_show_string(5, 72, "Speed:");
+        ips200_show_string(5, 96, "GyroZ:");
+        ips200_show_string(5, 120, "GYRO:");
+        ips200_show_string(5, 144, "Lost:");
+        ips200_show_string(5, 210, "BACK: Return");
+        view_cache.center = -9999; view_cache.steer = -9999; view_cache.speed = -9999;
+        view_cache.gyro = -9999; view_cache.gyro_ready = 255;
+    }
+    if(track_center != view_cache.center) { view_cache.center = track_center; ips200_set_color(RGB565_WHITE, RGB565_GRAY); ips200_show_int(80, 24, track_center, 4); }
+    if(steer_out != view_cache.steer) { view_cache.steer = steer_out; ips200_show_int(80, 48, steer_out, 5); }
+    if(params.base_speed != view_cache.speed) { view_cache.speed = params.base_speed; ips200_show_int(80, 72, params.base_speed, 5); }
+    if(gyro_yaw != view_cache.gyro) { view_cache.gyro = gyro_yaw; ips200_set_color(RGB565_GREEN, RGB565_GRAY); ips200_show_int(80, 96, gyro_yaw, 6); }
+    if(gyro_ready != view_cache.gyro_ready) {
+        view_cache.gyro_ready = gyro_ready;
+        if(gyro_ready) { ips200_set_color(RGB565_GREEN, RGB565_GRAY); ips200_show_string(80, 120, "OK   "); }
+        else { ips200_set_color(RGB565_RED, RGB565_GRAY); ips200_show_string(80, 120, "NO   "); }
+    }
+    ips200_set_color(RGB565_WHITE, RGB565_GRAY);
+    ips200_show_int(80, 144, lost_count, 3);
+}
+
+// ============================================================
+// Camera 菜单 - 稳定显示三条线
+// ============================================================
+void draw_camera_menu(void)
+{
+    if(!camera_new_frame) return;
+    camera_new_frame = 0;
+    
+    static uint8_t first_draw = 1;
+    if(first_draw) {
+        first_draw = 0;
+        draw_menu_background();
+        ips200_show_string(80, 0, "CAMERA VIEW");
+        ips200_show_string(20, 200, "BACK: Return");
+    }
+    
+    // 显示二值化图像
+    ips200_show_gray_image(0, 30, (const uint8 *)display_image, IMG_W, IMG_H, IMG_W, IMG_H, 0);
+    
+    int img_x = 0;
+    int img_y = 30;
+    
+    // ===== 左边界（红色） - 只在有效时画 =====
+    for(int row = 0; row < IMG_H; row++) {
+        if(l_border[row] > 0 && l_border[row] < IMG_W && l_border[row] != border_min) {
+            ips200_set_color(RGB565_RED, RGB565_BLACK);
+            ips200_draw_point(img_x + l_border[row], img_y + row, RGB565_RED);
+            if(l_border[row] > 0 && l_border[row] < IMG_W-1) 
+                ips200_draw_point(img_x + l_border[row] + 1, img_y + row, RGB565_RED);
+        }
+    }
+    
+    // ===== 右边界（红色） - 只在有效时画 =====
+    for(int row = 0; row < IMG_H; row++) {
+        if(r_border[row] > 0 && r_border[row] < IMG_W && r_border[row] != border_max) {
+            ips200_set_color(RGB565_RED, RGB565_BLACK);
+            ips200_draw_point(img_x + r_border[row], img_y + row, RGB565_RED);
+            if(r_border[row] > 0 && r_border[row] < IMG_W-1) 
+                ips200_draw_point(img_x + r_border[row] - 1, img_y + row, RGB565_RED);
+        }
+    }
+    
+    // ===== 中线（绿色） - 只在有效时画 =====
+    for(int row = 0; row < IMG_H; row++) {
+        if(center_line[row] > 0 && center_line[row] < IMG_W) {
+            ips200_set_color(RGB565_GREEN, RGB565_BLACK);
+            ips200_draw_point(img_x + center_line[row], img_y + row, RGB565_GREEN);
+            if(center_line[row] > 0) 
+                ips200_draw_point(img_x + center_line[row] - 1, img_y + row, RGB565_GREEN);
+            if(center_line[row] < IMG_W-1) 
+                ips200_draw_point(img_x + center_line[row] + 1, img_y + row, RGB565_GREEN);
+        }
+    }
+    
+    // ===== 底部粗中线 =====
+    for(int row = IMG_H - 3; row < IMG_H; row++) {
+        for(int dc = -4; dc <= 4; dc++) {
+            int nc = track_center + dc;
+            if(nc >= 0 && nc < IMG_W) {
+                ips200_set_color(RGB565_GREEN, RGB565_BLACK);
+                ips200_draw_point(img_x + nc, img_y + row, RGB565_GREEN);
+            }
+        }
+    }
+}
+
+// ============================================================
+// 【修改】菜单按键处理 - 使用key_scan()替代key_get_state()
+// ============================================================
+void menu_process(void)
+{
+    uint8_t key = key_scan();
+    if(key == 0) return;
+    
+    if(menu_state == MENU_EDIT) {
+        if(edit_mode == 1) {
+            float *v = NULL;
+            switch(menu_index) { case 0: v=&params.steer_kp; break; case 1: v=&params.steer_kp2; break; case 2: v=&params.steer_kd; break; case 3: v=&params.gyro_gkd; break; }
+            if(key == 1 && v) { *v += 0.01f; draw_pid_menu(); }
+            if(key == 2 && v) { *v -= 0.01f; draw_pid_menu(); }
+        } else if(edit_mode == 2) {
+            if(key == 1) { params.base_speed += 1; draw_speed_menu(); }
+            if(key == 2) { params.base_speed -= 1; draw_speed_menu(); }
+        } else if(edit_mode == 3) {
+            int16_t *v = NULL;
+            switch(menu_index) { case 0: v=&params.white_threshold; break; case 1: v=&params.min_line_width; break; case 2: v=&params.max_line_width; break; }
+            if(key == 1 && v) { *v += 2; draw_image_menu(); }
+            if(key == 2 && v) { *v -= 2; draw_image_menu(); }
+        } else if(edit_mode == 4) {
+            switch(menu_index) {
+                case 0: if(key==1||key==2) { params.obstacle_enable = !params.obstacle_enable; draw_obstacle_menu(); } break;
+                case 1: if(key==1) { params.obstacle_shrink_rate += 0.01f; draw_obstacle_menu(); } if(key==2) { params.obstacle_shrink_rate -= 0.01f; draw_obstacle_menu(); } break;
+                case 2: if(key==1) { params.obstacle_continuous++; draw_obstacle_menu(); } if(key==2 && params.obstacle_continuous>1) { params.obstacle_continuous--; draw_obstacle_menu(); } break;
+            }
+        }
+        if(key == 3 || key == 4) { menu_state = MENU_MAIN; edit_mode = 0; draw_main_menu(); }
+        return;
+    }
+    
+    if(menu_state == MENU_NORMAL) { if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); } return; }
+    
+    if(menu_state == MENU_MAIN) {
+        if(key == 1) { menu_index = (menu_index + 1) % 6; draw_main_menu(); }
+        if(key == 2) { menu_index = (menu_index + 5) % 6; draw_main_menu(); }
+        if(key == 3) {
+            switch(menu_index) {
+                case 0: menu_state = MENU_PID; menu_index = 0; draw_pid_menu(); break;
+                case 1: menu_state = MENU_SPEED; menu_index = 0; draw_speed_menu(); break;
+                case 2: menu_state = MENU_IMAGE; menu_index = 0; draw_image_menu(); break;
+                case 3: menu_state = MENU_OBSTACLE; menu_index = 0; draw_obstacle_menu(); break;
+                case 4: menu_state = MENU_VIEW; view_first_draw = 1; draw_view_menu(); break;
+                case 5: menu_state = MENU_CAMERA; draw_camera_menu(); break;
+            }
+        }
+        if(key == 4) { menu_state = MENU_NORMAL; }
+        return;
+    }
+    
+    if(menu_state == MENU_PID) {
+        if(key == 1) { menu_index = (menu_index + 1) % 4; draw_pid_menu(); }
+        if(key == 2) { menu_index = (menu_index + 3) % 4; draw_pid_menu(); }
+        if(key == 3) { edit_mode = 1; menu_state = MENU_EDIT; draw_pid_menu(); }
+        if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); }
+        return;
+    }
+    if(menu_state == MENU_SPEED) {
+        if(key == 3) { edit_mode = 2; menu_state = MENU_EDIT; draw_speed_menu(); }
+        if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); }
+        return;
+    }
+    if(menu_state == MENU_IMAGE) {
+        if(key == 1) { menu_index = (menu_index + 1) % 3; draw_image_menu(); }
+        if(key == 2) { menu_index = (menu_index + 2) % 3; draw_image_menu(); }
+        if(key == 3) { edit_mode = 3; menu_state = MENU_EDIT; draw_image_menu(); }
+        if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); }
+        return;
+    }
+    if(menu_state == MENU_OBSTACLE) {
+        if(key == 1) { menu_index = (menu_index + 1) % 3; draw_obstacle_menu(); }
+        if(key == 2) { menu_index = (menu_index + 2) % 3; draw_obstacle_menu(); }
+        if(key == 3) { edit_mode = 4; menu_state = MENU_EDIT; draw_obstacle_menu(); }
+        if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); }
+        return;
+    }
+    if(menu_state == MENU_VIEW) { if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); } return; }
+    if(menu_state == MENU_CAMERA) { if(key == 4) { menu_state = MENU_MAIN; menu_index = 0; draw_main_menu(); } return; }
+}
+
+// =====================PIT中断=====================
+void pit_handler(void) { imu963ra_get_gyro(); gyro_yaw = imu963ra_gyro_z; }
+
+// =====================主函数=====================
+int main(void)
+{
+    clock_init(SYSTEM_CLOCK_120M);
+    debug_init();
+    
+    gpio_init(LED1, GPO, GPIO_HIGH, GPO_PUSH_PULL);
+    gpio_init(DIR_L, GPO, GPIO_HIGH, GPO_PUSH_PULL);
+    pwm_init(PWM_L, 17000, 0);
+    gpio_init(DIR_R, GPO, GPIO_HIGH, GPO_PUSH_PULL);
+    pwm_init(PWM_R, 17000, 0);
+    
+    ips200_set_dir(IPS200_PORTAIT);
+    ips200_set_font(IPS200_8X16_FONT);
+    ips200_set_color(RGB565_RED, RGB565_BLACK);
+    ips200_init(IPS200_TYPE_SPI);
+    
+    draw_menu_background();
+    ips200_show_string(60, 40, "Initializing...");
+    ips200_show_string(60, 70, "GYRO:");
+    
+    system_delay_ms(100);
+    if(imu963ra_init()) { gyro_ready = 0; ips200_set_color(RGB565_RED, RGB565_BLACK); ips200_show_string(60, 100, "FAIL"); }
+    else { gyro_ready = 1; pit_ms_init(PIT_TIMER, 5); ips200_set_color(RGB565_GREEN, RGB565_BLACK); ips200_show_string(60, 100, "OK"); }
+    ips200_set_color(RGB565_RED, RGB565_BLACK); system_delay_ms(500);
+    
+    ips200_show_string(60, 120, "Camera:");
+    while(1) {
+        if(mt9v03x_init()) { ips200_show_string(60, 140, "FAIL"); gpio_toggle_level(LED1); system_delay_ms(500); }
+        else { ips200_set_color(RGB565_GREEN, RGB565_BLACK); ips200_show_string(60, 140, "OK"); ips200_set_color(RGB565_RED, RGB565_BLACK); break; }
+    }
+    
+    ips200_show_string(60, 160, "Set Exposure...");
+    mt9v03x_set_exposure_time(50);
+    system_delay_ms(200);
+    ips200_set_color(RGB565_GREEN, RGB565_BLACK);
+    ips200_show_string(60, 180, "Exposure OK");
+    ips200_set_color(RGB565_RED, RGB565_BLACK);
+    system_delay_ms(500);
+    
+    // ============================================================
+    // 【修改】按键初始化 - 使用GPIO直接读取，替代key_init()
+    // ============================================================
+    // 初始化按键GPIO
+    gpio_init(KEY_1_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    gpio_init(KEY_2_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    gpio_init(KEY_3_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    gpio_init(KEY_4_PIN, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    
+    gpio_init(SWITCH1, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    gpio_init(SWITCH2, GPI, GPIO_HIGH, GPI_FLOATING_IN);
+    gpio_init(LED2, GPO, GPIO_HIGH, GPO_PUSH_PULL);
+    gpio_init(D7, GPO, GPIO_LOW, GPO_PUSH_PULL); gpio_set_level(D7, GPIO_LOW);
+    gpio_init(D12, GPO, GPIO_LOW, GPO_PUSH_PULL); gpio_set_level(D12, GPIO_LOW);
+    gpio_init(D13, GPO, GPIO_LOW, GPO_PUSH_PULL); gpio_set_level(D13, GPIO_LOW);
+    gpio_init(D14, GPO, GPIO_LOW, GPO_PUSH_PULL); gpio_set_level(D14, GPIO_LOW);
+    gpio_init(D15, GPO, GPIO_LOW, GPO_PUSH_PULL); gpio_set_level(D15, GPIO_LOW);
+    
+    draw_menu_background();
+    ips200_show_string(60, 60, "Car Ready!");
+    ips200_show_string(60, 100, "Press BACK");
+    ips200_show_string(60, 140, "to enter menu");
+    if(gyro_ready) { ips200_set_color(RGB565_GREEN, RGB565_BLACK); ips200_show_string(60, 180, "GYRO: OK"); }
+    else { ips200_set_color(RGB565_RED, RGB565_BLACK); ips200_show_string(60, 180, "GYRO: NO"); }
+    ips200_set_color(RGB565_RED, RGB565_BLACK);
+    system_delay_ms(1500);
+    
+    menu_state = MENU_NORMAL;
+    uint16 count_led = 0;
+    uint32_t loop_count = 0;
+    
+    while(1) {
+        loop_count++;
+        gpio_set_level(D7, GPIO_LOW); gpio_set_level(D12, GPIO_LOW);
+        gpio_set_level(D13, GPIO_LOW); gpio_set_level(D14, GPIO_LOW);
+        gpio_set_level(D15, GPIO_LOW);
+        
+        if(mt9v03x_finish_flag) { camera_new_frame = 1; }
+        
+        vision_process();
+        steer_pid_calc();
+        
+        // ============================================================
+        // 电机输出 - 转向方向修正
+        // ============================================================
+        int16_t speed = params.base_speed;
+        int16_t diff = (int16_t)(steer_out * 15 / 600);
+        
+        int16_t left_speed = speed - diff;
+        int16_t right_speed = speed + diff;
+        
+        if(left_speed > 50) left_speed = 50;
+        if(left_speed < -50) left_speed = -50;
+        if(right_speed > 50) right_speed = 50;
+        if(right_speed < -50) right_speed = -50;
+        
+        // 左电机
+        if(left_speed >= 0) {
+            gpio_set_level(DIR_L, GPIO_LOW);
+            pwm_set_duty(PWM_L, left_speed * (PWM_DUTY_MAX / 100));
+        } else {
+            gpio_set_level(DIR_L, GPIO_HIGH);
+            pwm_set_duty(PWM_L, (-left_speed) * (PWM_DUTY_MAX / 100));
+        }
+        
+        // 右电机
+        if(right_speed >= 0) {
+            gpio_set_level(DIR_R, GPIO_LOW);
+            pwm_set_duty(PWM_R, right_speed * (PWM_DUTY_MAX / 100));
+        } else {
+            gpio_set_level(DIR_R, GPIO_HIGH);
+            pwm_set_duty(PWM_R, (-right_speed) * (PWM_DUTY_MAX / 100));
+        }
+        
+        if(gpio_get_level(SWITCH1)) { if(25 > count_led) gpio_set_level(LED1, GPIO_LOW); else gpio_set_level(LED1, GPIO_HIGH); }
+        else { gpio_set_level(LED1, GPIO_HIGH); }
+        if(gpio_get_level(SWITCH2)) { if(75 > count_led) gpio_set_level(LED2, GPIO_HIGH); else gpio_set_level(LED2, GPIO_LOW); }
+        else { gpio_set_level(LED2, GPIO_HIGH); }
+        count_led = ((100 != count_led) ? (count_led + 1) : (1));
+        
+        // ============================================================
+        // 【修改】按键处理 - 直接调用menu_process()，不再调用key_scanner()
+        // ============================================================
+        menu_process();
+        if(menu_state == MENU_CAMERA) draw_camera_menu();
+        if(menu_state == MENU_VIEW) draw_view_menu();
+        system_delay_ms(30);
+    }
+}
